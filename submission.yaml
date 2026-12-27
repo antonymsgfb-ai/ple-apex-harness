@@ -1,0 +1,13 @@
+name: apex-eng-harness
+model_api: google-cloud/claude-opus-5-5
+install: >-
+  uv venv --python 3.12 /opt/harness/venv &&
+  uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  MAX_OUTPUT_TOKENS: "16000"
+  REASONING_EFFORT: "high"
+  MAX_STEPS: "140"
+  COMPACT_THRESHOLD_TOKENS: "80000"
+  VERIFY_PASS: "true"
+  LOG_LEVEL: "info"
