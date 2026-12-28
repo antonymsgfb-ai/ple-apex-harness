@@ -87,8 +87,8 @@ jobs:
         if: steps.sel.outputs.run == 'true'
         env:
           DEV_MODEL_API_KEY: ${{ secrets.DEV_MODEL_API_KEY }}
-          DEV_MODEL_BASE_URL: ${{ vars.DEV_MODEL_BASE_URL }}
-          DEV_MODEL_NAME: ${{ vars.DEV_MODEL_NAME }}
+          DEV_MODEL_BASE_URL: https://generativelanguage.googleapis.com/v1beta/openai/
+          DEV_MODEL_NAME: gemini-flash-lite-latest
         run: |
           test -n "$DEV_MODEL_API_KEY" && test -n "$DEV_MODEL_BASE_URL" && test -n "$DEV_MODEL_NAME" || { echo "missing DEV_MODEL_* secret/vars"; exit 1; }
           export PATH="$HOME/.local/bin:$PATH"
