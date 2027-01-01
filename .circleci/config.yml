@@ -1,0 +1,102 @@
+version: 2.1
+jobs:
+  eval:
+    parameters:
+      task:
+        type: string
+    machine:
+      image: ubuntu-2204:current
+    resource_class: medium
+    working_directory: ~/entry
+    steps:
+      - checkout
+      - run:
+          name: Clone PLE kit
+          command: git clone --depth 1 https://github.com/google-research/ple.git ~/ple
+      - run:
+          name: Install uv and Harbor
+          command: |
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+            uv tool install harbor==0.20.0 --with websockets
+            docker info | grep -E 'CPUs|Total Memory' || true
+            df -h /
+      - run:
+          name: Start model proxy
+          command: |
+            test -n "$DEV_MODEL_API_KEY" && test -n "$DEV_MODEL_BASE_URL" && test -n "$DEV_MODEL_NAME" || { echo "missing DEV_MODEL_* in ple-secrets context"; exit 1; }
+            export PATH="$HOME/.local/bin:$PATH"
+            cat > /tmp/proxy.yaml <<EOF
+            model_list:
+              - model_name: claude-opus-5-5
+                litellm_params:
+                  model: openai/$DEV_MODEL_NAME
+                  api_base: $DEV_MODEL_BASE_URL
+                  api_key: os.environ/DEV_MODEL_API_KEY
+              - model_name: claude-opus-5-5-judge
+                litellm_params:
+                  model: openai/$DEV_MODEL_NAME
+                  api_base: $DEV_MODEL_BASE_URL
+                  api_key: os.environ/DEV_MODEL_API_KEY
+            litellm_settings:
+              drop_params: true
+              num_retries: 3
+              request_timeout: 1800
+            general_settings:
+              master_key: os.environ/MODEL_PROXY_KEY
+            EOF
+            export MODEL_PROXY_KEY=ple-local-proxy
+            nohup uvx --from 'litellm[proxy]' litellm --config /tmp/proxy.yaml --host 0.0.0.0 --port 4000 > /tmp/proxy.log 2>&1 &
+            for i in $(seq 1 60); do curl -sf http://localhost:4000/health/liveliness && break || sleep 5; done
+            curl -sf http://localhost:4000/health/liveliness
+      - run:
+          name: Run one dev task
+          no_output_timeout: 180m
+          command: |
+            test -n "$HF_TOKEN" || { echo "missing HF_TOKEN in ple-secrets context"; exit 1; }
+            export PATH="$HOME/.local/bin:$PATH"
+            export MODEL_PROXY_KEY=ple-local-proxy
+            export MODEL_PROXY_URL=http://localhost:4000
+            cd ~/ple
+            uv run python eval/run.py ~/entry --tasks << parameters.task >> --trials 1 || true
+            ls -la ~/entry/artifacts/ || true
+      - store_artifacts:
+          path: ~/entry/artifacts
+          destination: artifacts-<< parameters.task >>
+workflows:
+  ple-eval:
+    jobs:
+      - eval:
+          context: ple-secrets
+          matrix:
+            parameters:
+              task:
+                - data-hall-mep-routing
+                - fire-test-validation-memo
+                - data-hall-mep-routing-offset
+                - eor-review-corrections
+                - foundation-strategy
+                - landscape-sheet-revision
+                - data-center-site-model
+                - engineers-estimate-check
+                - footing-settlement-verification
+                - solar-supplemental-review
+                - solar-witness-test-package
+                - frame-extension-method
+                - fire-solve-convergence
+                - les-mesh-resolution
+                - mv-conveyance-study
+                - data-hall-device-takeoff
+                - division-26-specifications
+                - heat-rejection-life-cycle-cost
+                - cooling-water-flush-plan
+                - wind-diaphragm-shear
+                - seismic-diaphragm-shear
+                - roof-deck-design
+                - fill-compaction-acceptance
+                - shoring-design-verification
+                - emergency-spillway-check
+                - pre-application-capacity-response
+                - permission-to-operate-memo
+                - backfeed-energization-reply
+                - lv-cable-sizing
