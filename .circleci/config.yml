@@ -26,7 +26,7 @@ jobs:
           command: |
             test -n "$DEV_MODEL_API_KEY" && test -n "$DEV_MODEL_BASE_URL" && test -n "$DEV_MODEL_NAME" || { echo "missing DEV_MODEL_* in ple-secrets context"; exit 1; }
             export PATH="$HOME/.local/bin:$PATH"
-            cat > /tmp/proxy.yaml <<EOF
+            cat > /tmp/proxy.yaml \<<EOF
             model_list:
               - model_name: claude-opus-5-5
                 litellm_params:
