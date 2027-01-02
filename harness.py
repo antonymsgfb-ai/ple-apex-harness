@@ -622,18 +622,93 @@ def _execute_tool(
     return json.dumps({"error": f"Unknown tool: {name}"})
 
 
-def _compact_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep the opening task message and the most recent 8 turns; summarize the middle."""
-    if len(messages) <= 10:
+def _is_tool_result_turn(msg: dict[str, Any]) -> bool:
+    content = msg.get("content")
+    return (
+        msg.get("role") == "user"
+        and isinstance(content, list)
+        and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    )
+
+
+def _compact_history(
+    messages: list[dict[str, Any]], session: Session | None = None, keep_tail: int = 8
+) -> list[dict[str, Any]]:
+    """Keep the opening task message and recent turns; drop the middle.
+
+    The tail boundary is aligned so it never starts with an orphaned
+    tool_result turn (its matching assistant tool_use was compacted away),
+    which providers reject with HTTP 400. The engineering register, which
+    holds the governing constraints outside the compressible history, is
+    re-injected verbatim so compaction cannot silently drop hard rules.
+    """
+    if len(messages) <= keep_tail + 2:
         return messages
     head = messages[:1]
-    tail = messages[-8:]
-    middle = messages[1:-8]
+    start = len(messages) - keep_tail
+    # Walk back to the assistant turn that issued the tool calls whose
+    # results open the tail, so tool_use/tool_result pairs stay intact.
+    while start > 1 and _is_tool_result_turn(messages[start]):
+        start -= 1
+    tail = messages[start:]
+    middle = messages[1:start]
     summary_note = (
         f"[Context compacted: {len(middle)} earlier turns omitted to preserve token budget. "
-        "Refer to /tmp/eng_register.md and files in workdir for your verified state and deliverables.]"
+        "Your verified state is in /tmp/eng_register.md (reproduced below) and in the "
+        "files already written in the workdir. Do not redo completed work.]"
     )
+    if session is not None:
+        try:
+            register = session.read_file("/tmp/eng_register.md").decode("utf-8", "replace")
+            if register.strip():
+                summary_note += "\n\n## /tmp/eng_register.md\n" + register[:12000]
+        except Exception:
+            pass
     return head + [{"role": "user", "content": [{"type": "text", "text": summary_note}]}] + tail
+
+
+def _parse_all_ok(check_json: str) -> bool:
+    """True only if verify_deliverables JSON explicitly reports all_ok."""
+    try:
+        # The container script prints pure JSON, but tolerate leading noise.
+        start = check_json.find("{")
+        data = json.loads(check_json[start:]) if start >= 0 else {}
+    except (json.JSONDecodeError, ValueError):
+        return False
+    return data.get("all_ok") is True
+
+
+def _is_context_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in (
+            "400",
+            "context",
+            "too long",
+            "too many tokens",
+            "max_tokens",
+            "prompt is too",
+            "input length",
+        )
+    )
+
+
+def _status_text(step: int, max_steps: int, left: float | None, budget: float | None) -> str:
+    parts = [f"step {step + 1}/{max_steps}"]
+    if left is not None:
+        parts.append(f"{int(left // 60)}m{int(left % 60):02d}s left")
+        if budget:
+            parts.append(f"{100.0 * max(0.0, budget - left) / budget:.0f}% of time used")
+    return "[STATUS: " + ", ".join(parts) + "]"
+
+
+def _append_status(messages: list[dict[str, Any]], text: str) -> None:
+    """Attach a status note to the trailing user turn (keeps turn pairing)."""
+    if messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), list):
+        messages[-1]["content"].append({"type": "text", "text": text})
+    else:
+        messages.append({"role": "user", "content": [{"type": "text", "text": text}]})
 
 
 def solve(session: Session) -> str:
@@ -658,8 +733,12 @@ def solve(session: Session) -> str:
     ]
 
     audited = False
+    audit_rounds = 0
+    max_audit_rounds = int(os.environ.get("AUDIT_MAX_ROUNDS", "4"))
     wrapup_sent = False
     last_summary = ""
+    budget = session.time_left()
+    milestones_sent: set[int] = set()
 
     for step in range(max_steps):
         session.check_cancelled()
@@ -667,9 +746,39 @@ def solve(session: Session) -> str:
         left = session.time_left()
         if left is not None and left < 240 and not wrapup_sent:
             wrapup_sent = True
-            messages.append({"role": "user", "content": [{"type": "text", "text": TIME_WRAPUP_PROMPT}]})
+            _append_status(messages, TIME_WRAPUP_PROMPT)
+        elif left is not None and budget:
+            used_pct = 100.0 * max(0.0, budget - left) / budget
+            for milestone, guidance in (
+                (50, "Half the time is used: a complete skeleton of every deliverable must exist on disk by now; optimize only after that."),
+                (75, "75% of time used: stop exploring, finish and verify deliverables, run the hard-constraint audit."),
+                (90, "90% of time used: write final files, verify_deliverables, and call finish_task."),
+            ):
+                if used_pct >= milestone and milestone not in milestones_sent:
+                    milestones_sent.add(milestone)
+                    _append_status(
+                        messages,
+                        _status_text(step, max_steps, left, budget) + " " + guidance,
+                    )
+        if step > 0 and step % 10 == 0:
+            _append_status(messages, _status_text(step, max_steps, left, budget))
 
-        asst_text, tool_calls, input_tokens = client.call(SYSTEM_PROMPT, messages, tools)
+        # A 400 (context too long / malformed history) must not kill the
+        # task: compact aggressively and retry, twice at most.
+        for context_attempt in range(3):
+            try:
+                asst_text, tool_calls, input_tokens = client.call(SYSTEM_PROMPT, messages, tools)
+                break
+            except RuntimeError as exc:
+                if context_attempt >= 2 or not _is_context_error(exc):
+                    raise
+                session.log(f"Step {step}: model 400/context error, compacting and retrying: {exc}")
+                messages = _compact_history(messages, session, keep_tail=4 - context_attempt * 2)
+                _append_status(
+                    messages,
+                    "[Context was compacted after a provider error. Re-read "
+                    "/tmp/eng_register.md and the deliverables on disk, then continue.]",
+                )
         if asst_text:
             last_summary = asst_text
             session.final_message = last_summary[:4000]
@@ -715,18 +824,47 @@ def solve(session: Session) -> str:
             deliverables = list(finish_requested["input"].get("deliverables") or [])
             session.final_message = summary
 
-            if verify_pass_enabled and not audited and not wrapup_sent:
-                audited = True
+            if verify_pass_enabled and not wrapup_sent:
+                # Blocking audit gate: finish_task is rejected until
+                # verify_deliverables reports all_ok AND one independent
+                # audit round has run. Bounded rounds so a genuinely
+                # impossible check cannot burn the whole time budget;
+                # after the bound, the best-effort summary is returned
+                # with the defects logged.
                 check_json = _verify_deliverables_in_container(session, deliverables)
-                tool_results.append(
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": finish_requested["id"],
-                        "content": f"Pre-exit verification check:\n{check_json}\n\n{VERIFICATION_AUDIT_PROMPT}",
-                    }
-                )
-                messages.append({"role": "user", "content": tool_results})
-                continue
+                all_ok = _parse_all_ok(check_json)
+                if (not all_ok or not audited) and audit_rounds < max_audit_rounds:
+                    audit_rounds += 1
+                    audited = True
+                    verdict = (
+                        "REJECTED: deliverable verification FAILED. Fix every "
+                        "defect below, re-run verify_deliverables, and only "
+                        "then call finish_task again."
+                        if not all_ok
+                        else "Verification passed. Run the independent audit "
+                        "below; if it finds any defect, fix it before "
+                        "calling finish_task again."
+                    )
+                    session.log(
+                        f"Step {step}: finish_task blocked (round {audit_rounds}, all_ok={all_ok})."
+                    )
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": finish_requested["id"],
+                            "content": (
+                                f"{verdict}\nPre-exit verification check:\n{check_json}"
+                                f"\n\n{VERIFICATION_AUDIT_PROMPT}"
+                            ),
+                        }
+                    )
+                    messages.append({"role": "user", "content": tool_results})
+                    continue
+                if not all_ok:
+                    session.log(
+                        f"Step {step}: audit rounds exhausted ({max_audit_rounds}); "
+                        f"returning best-effort summary. Last check: {check_json[:500]}"
+                    )
 
             return summary
 
@@ -734,6 +872,6 @@ def solve(session: Session) -> str:
 
         if input_tokens > compact_thresh:
             session.log(f"Step {step}: compacting history at {input_tokens} input tokens.")
-            messages = _compact_history(messages)
+            messages = _compact_history(messages, session)
 
     return last_summary or session.final_message
